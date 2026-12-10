@@ -1,32 +1,22 @@
 import "server-only";
 
-import { and, eq, gte, lt, sql } from "drizzle-orm";
+import { and, eq, gte, lt } from "drizzle-orm";
 import type { FailedAttempt } from "@/domain/access/lockout";
-import { db, type Tx } from "./client";
+import type { Tx } from "./client";
+import { withAppLock } from "./locks";
 import { signInAttempts } from "./schema";
 
 const ATTEMPT_RETENTION_MS = 24 * 60 * 60 * 1000;
 
-// Arbitrary fixed key namespacing this app's sign-in serialization lock (see withSignInLock).
-// Any 63-bit integer works here; it only has to be constant and not reused for another lock.
-const SIGN_IN_LOCK_KEY = 20_260_005;
-
-// Runs `run` inside one transaction serialized by a transaction-scoped Postgres advisory lock,
-// so concurrent sign-in attempts are processed strictly one at a time. Without this, N
-// concurrent requests from the same IP could all read the same stale failure count, all get
-// their PIN evaluated, and all slip past a threshold that should have blocked everyone after the
-// first N-1 (see src/app/ingresar/actions.ts, which is the only caller: it reads recent
-// failures, decides, evaluates the PIN and records the outcome all inside this one lock).
-//
-// The lock is transaction-scoped (`pg_advisory_xact_lock`, not the session-scoped
-// `pg_advisory_lock`) because it is released automatically at commit or rollback; a
-// session-scoped lock would depend on explicitly unlocking the same physical connection, which
-// Supabase's pooler in transaction mode does not guarantee stays associated with this request.
+// Runs `run` inside one transaction serialized by the "sign_in" application lock (see
+// src/db/locks.ts), so concurrent sign-in attempts are processed strictly one at a time. Without
+// this, N concurrent requests from the same IP could all read the same stale failure count, all
+// get their PIN evaluated, and all slip past a threshold that should have blocked everyone after
+// the first N-1 (see src/app/ingresar/actions.ts, which is the only caller: it reads recent
+// failures, decides, evaluates the PIN and records the outcome all inside this one lock). The lock
+// is released automatically when the transaction commits or rolls back.
 export async function withSignInLock<T>(run: (tx: Tx) => Promise<T>): Promise<T> {
-  return db.transaction(async (tx) => {
-    await tx.execute(sql`select pg_advisory_xact_lock(${SIGN_IN_LOCK_KEY})`);
-    return run(tx);
-  });
+  return withAppLock("sign_in", run);
 }
 
 // Records one sign-in attempt whose PIN was actually evaluated (see src/app/ingresar/actions.ts

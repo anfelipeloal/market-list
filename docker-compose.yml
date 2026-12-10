@@ -1,0 +1,24 @@
+# Local database for development: the same engine Hostinger runs (MariaDB), so behavior such as
+# collations and lock semantics matches production. Start with `pnpm db:start`.
+# Keep the image's major version in line with Hostinger's (phpMyAdmin → SQL → SELECT VERSION();).
+services:
+  db:
+    image: mariadb:11.8
+    environment:
+      MARIADB_DATABASE: mercado
+      MARIADB_USER: mercado
+      MARIADB_PASSWORD: mercado
+      MARIADB_ROOT_PASSWORD: root
+    ports:
+      - "3306:3306"
+    volumes:
+      - db-data:/var/lib/mysql
+    # Lets `docker compose up --wait` return only once the server accepts connections.
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+volumes:
+  db-data:

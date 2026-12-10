@@ -12,7 +12,7 @@ export type DeleteCategoryResult =
 // deletes the Category's Products first. An empty Category may always be deleted. Mirrors the
 // database's own products.categoryId "on delete restrict" constraint (src/db/schema.ts), which is
 // the final backstop if a Product is created in this Category between this check and the delete
-// (see src/db/pg-errors.ts#isForeignKeyViolation). Does not touch the database.
+// (see src/db/db-errors.ts#isForeignKeyViolation). Does not touch the database.
 export function validateCategoryDeletion(
   categoryId: string,
   existingCategories: readonly Category[],

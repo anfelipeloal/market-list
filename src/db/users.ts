@@ -5,15 +5,15 @@ import { normalizeName } from "@/domain/catalog/names";
 import { isValidId } from "@/domain/ids";
 import { isValidPin } from "@/domain/access/pin";
 import { hashPin } from "@/lib/pin-hash";
-import { isUniqueViolation } from "./pg-errors";
-import { db, type Tx } from "./client";
+import { isUniqueViolation } from "./db-errors";
+import { affectedRows, db, type DbOrTx, type Tx } from "./client";
+import { withAppLock } from "./locks";
 import { sessions, users } from "./schema";
 
-// Either the plain db client or a transaction handle: every function below that a caller might
-// need to run inside withAdminGuardLock's transaction (see below) accepts this instead of
-// hardcoding `db`, so the same statements work whether or not they're serialized by that lock —
-// exactly like src/db/sign-in-attempts.ts's functions accept a Tx for the same reason.
-type DbOrTx = Tx | typeof db;
+// Every function below that a caller might need to run inside withAdminGuardLock's transaction
+// (see below) accepts a DbOrTx instead of hardcoding `db`, so the same statements work whether or
+// not they're serialized by that lock — exactly like src/db/sign-in-attempts.ts's functions accept
+// a Tx for the same reason.
 
 export type SignedInUser = { id: string; name: string; isAdmin: boolean };
 
@@ -32,8 +32,9 @@ export async function findUserByPinHash(tx: Tx, pinHash: string): Promise<Signed
 
 // Creates the first Admin from deployment configuration the moment anyone reaches the sign-in
 // path while the Household has no Users yet. No manual seed step. Idempotent: if two requests
-// both see an empty table, the second insert's unique constraints are violated and ignored via
-// onConflictDoNothing, so only one Admin is ever created. Runs inside the sign-in action's
+// both see an empty table, the second insert's unique constraints are violated and ignored (ON
+// DUPLICATE KEY UPDATE with a no-op assignment, which unlike INSERT IGNORE swallows nothing but
+// duplicate keys), so only one Admin is ever created. Runs inside the sign-in action's
 // transaction for the same reason as findUserByPinHash above.
 export async function ensureFirstAdminExists(tx: Tx): Promise<void> {
   const existing = await tx.select({ id: users.id }).from(users).limit(1);
@@ -56,31 +57,23 @@ export async function ensureFirstAdminExists(tx: Tx): Promise<void> {
       pinHash: hashPin(pin),
       isAdmin: true,
     })
-    .onConflictDoNothing();
+    .onDuplicateKeyUpdate({ set: { id: sql`id` } });
 }
 
-// Arbitrary fixed key namespacing the Admin-count guard's serialization lock (see
-// withAdminGuardLock below). Distinct from SIGN_IN_LOCK_KEY (src/db/sign-in-attempts.ts) — every
-// advisory lock needs its own constant, and this one guards a different invariant.
-const ADMIN_GUARD_LOCK_KEY = 20_260_013;
-
-// Runs `run` inside one transaction serialized by a transaction-scoped Postgres advisory lock, so
-// two changes to who is an Admin can never both pass the last-Admin check at once. Without this,
-// removeUser's read-decide-delete (src/app/(app)/usuarios/actions.ts) is three unserialized round
-// trips: two Admins removing each other at nearly the same moment could each read the same
-// "two Admins" snapshot, each decide their own removal is safe, and both deletes commit — leaving
-// the Household with zero Admins, breaking CONTEXT.md's invariant that it always has at least one.
-// Modeled on withSignInLock (src/db/sign-in-attempts.ts), which serializes the sign-in lockout's
-// own read-decide-record sequence the same way.
+// Runs `run` inside one transaction serialized by the "admin_guard" application lock (see
+// src/db/locks.ts), so two changes to who is an Admin can never both pass the last-Admin check at
+// once. Without this, removeUser's read-decide-delete (src/app/(app)/usuarios/actions.ts) is three
+// unserialized round trips: two Admins removing each other at nearly the same moment could each
+// read the same "two Admins" snapshot, each decide their own removal is safe, and both deletes
+// commit — leaving the Household with zero Admins, breaking CONTEXT.md's invariant that it always
+// has at least one. Modeled on withSignInLock (src/db/sign-in-attempts.ts), which serializes the
+// sign-in lockout's own read-decide-record sequence the same way.
 //
 // Every caller must re-read the Users INSIDE this transaction (not before it) via the `tx` this
 // hands to `run`, and write inside it too. Ticket #14 (granting/revoking the Admin role) must
 // reuse this same lock: a demotion racing a removal is exactly the same failure.
 export async function withAdminGuardLock<T>(run: (tx: Tx) => Promise<T>): Promise<T> {
-  return db.transaction(async (tx) => {
-    await tx.execute(sql`select pg_advisory_xact_lock(${ADMIN_GUARD_LOCK_KEY})`);
-    return run(tx);
-  });
+  return withAppLock("admin_guard", run);
 }
 
 // Powers the Usuarios screen (ticket #13, Admin-only — enforced by requireAdmin before this is
@@ -93,7 +86,7 @@ export async function listUsers(client: DbOrTx = db): Promise<SignedInUser[]> {
   return client.select(USER_COLUMNS).from(users);
 }
 
-// Re-reads a User by normalized name after a unique-constraint race (see src/db/pg-errors.ts and
+// Re-reads a User by normalized name after a unique-constraint race (see src/db/db-errors.ts and
 // insertUserOrDuplicate below), to build the duplicate-name message from the row that actually
 // won, and as the race guard for a rename (see updateUserName's caller,
 // src/app/(app)/usuarios/actions.ts#renameUser, which reuses writeUniqueOrDuplicate exactly like
@@ -126,16 +119,14 @@ export type InsertUserResult =
 // core first, see validateNewUser in src/domain/access/create-user.ts) and users.pinHash (which
 // the domain core can NEVER check itself, since hashing a PIN needs PIN_HASH_SECRET, a server-only
 // value — see hashPin). This can't reuse the generic writeUniqueOrDuplicate helper
-// (src/db/pg-errors.ts), which only knows how to report one kind of duplicate: on a unique
+// (src/db/db-errors.ts), which only knows how to report one kind of duplicate: on a unique
 // violation here, a re-read by normalized name tells the two race outcomes apart — found means the
 // name lost the race, not found means the only other unique column (pinHash) must have.
 export async function insertUserOrDuplicate(name: string, normalizedName: string, pin: string): Promise<InsertUserResult> {
+  const id = crypto.randomUUID();
   try {
-    const [user] = await db
-      .insert(users)
-      .values({ name, normalizedName, pinHash: hashPin(pin), isAdmin: false })
-      .returning(USER_COLUMNS);
-    return { outcome: "written", user };
+    await db.insert(users).values({ id, name, normalizedName, pinHash: hashPin(pin), isAdmin: false });
+    return { outcome: "written", user: { id, name, isAdmin: false } };
   } catch (error) {
     if (!isUniqueViolation(error)) throw error;
     const existing = await findUserByNormalizedName(normalizedName);
@@ -154,8 +145,13 @@ export async function updateUserName(id: string, name: string, normalizedName: s
     throw new Error(`updateUserName called with a malformed id: ${JSON.stringify(id)}`);
   }
 
-  const [user] = await db.update(users).set({ name, normalizedName }).where(eq(users.id, id)).returning(USER_COLUMNS);
-  return user;
+  // The UPDATE and the read-back share one transaction, so the row read back is exactly the one
+  // just written (the UPDATE's row lock holds until commit).
+  return db.transaction(async (tx) => {
+    await tx.update(users).set({ name, normalizedName }).where(eq(users.id, id));
+    const [user] = await tx.select(USER_COLUMNS).from(users).where(eq(users.id, id)).limit(1);
+    return user;
+  });
 }
 
 // Removes a User (ticket #13, Admin-only — the last-Admin guard is the domain core's
@@ -164,12 +160,18 @@ export async function updateUserName(id: string, name: string, normalizedName: s
 // CASCADE (see src/db/schema.ts, sessions.userId), ending their access immediately instead of
 // waiting for their session to expire on its own. Accepts a transaction handle (see DbOrTx) so the
 // delete commits (or rolls back) as part of the same locked transaction as the read that decided
-// it was safe.
+// it was safe; given one, the inner transaction below is a savepoint inside it.
 export async function deleteUser(id: string, client: DbOrTx = db): Promise<SignedInUser | null> {
   if (!isValidId(id)) return null;
 
-  const [user] = await client.delete(users).where(eq(users.id, id)).returning(USER_COLUMNS);
-  return user ?? null;
+  // Locks the row, reads what is about to be deleted, then deletes it: the lock keeps the row
+  // from changing in between, so the User returned is exactly the one removed.
+  return client.transaction(async (tx) => {
+    const [user] = await tx.select(USER_COLUMNS).from(users).where(eq(users.id, id)).for("update");
+    if (!user) return null;
+    await tx.delete(users).where(eq(users.id, id));
+    return user;
+  });
 }
 
 export type UpdateUserPinResult = { outcome: "written" } | { outcome: "duplicatePin" } | { outcome: "notFound" };
@@ -195,8 +197,8 @@ export async function updateUserPin(id: string, pin: string): Promise<UpdateUser
 
   try {
     return await db.transaction(async (tx) => {
-      const [user] = await tx.update(users).set({ pinHash: hashPin(pin) }).where(eq(users.id, id)).returning(USER_COLUMNS);
-      if (!user) return { outcome: "notFound" } as const;
+      const result = await tx.update(users).set({ pinHash: hashPin(pin) }).where(eq(users.id, id));
+      if (affectedRows(result) === 0) return { outcome: "notFound" } as const;
 
       await tx.delete(sessions).where(eq(sessions.userId, id));
       return { outcome: "written" } as const;
@@ -218,6 +220,10 @@ export async function updateUserPin(id: string, pin: string): Promise<UpdateUser
 export async function setUserAdmin(id: string, isAdmin: boolean, client: DbOrTx = db): Promise<SignedInUser | null> {
   if (!isValidId(id)) return null;
 
-  const [user] = await client.update(users).set({ isAdmin }).where(eq(users.id, id)).returning(USER_COLUMNS);
-  return user ?? null;
+  return client.transaction(async (tx) => {
+    const result = await tx.update(users).set({ isAdmin }).where(eq(users.id, id));
+    if (affectedRows(result) === 0) return null;
+    const [user] = await tx.select(USER_COLUMNS).from(users).where(eq(users.id, id)).limit(1);
+    return user ?? null;
+  });
 }

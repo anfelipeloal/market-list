@@ -4,7 +4,7 @@ import { and, eq, inArray, TransactionRollbackError } from "drizzle-orm";
 import { dedupeValidIds, isValidId } from "@/domain/ids";
 import { decideUndoFinishTrip } from "@/domain/shopping/finish-trip";
 import { RESET_TRANSITION, transitionRule, type ProductStatus, type ShoppingTransition } from "@/domain/shopping/status";
-import { db } from "./client";
+import { affectedRows, db } from "./client";
 import { categories, products } from "./schema";
 
 export type ProductRow = { id: string; name: string; categoryId: string; status: ProductStatus };
@@ -21,14 +21,17 @@ export async function listProducts(): Promise<ProductRow[]> {
 }
 
 // New Products always start in the Pantry (the column's default), so the caller never passes a
-// status: nothing creates a Product directly on the Shopping List or In Cart.
+// status: nothing creates a Product directly on the Shopping List or In Cart. The id is generated
+// here rather than by the database, so the inserted row is known without a RETURNING clause (see
+// src/db/schema.ts).
 export async function insertProduct(name: string, normalizedName: string, categoryId: string): Promise<ProductRow> {
-  const [product] = await db.insert(products).values({ name, normalizedName, categoryId }).returning(PRODUCT_COLUMNS);
-  return product;
+  const id = crypto.randomUUID();
+  await db.insert(products).values({ id, name, normalizedName, categoryId });
+  return { id, name, categoryId, status: "pantry" };
 }
 
 // Re-reads a Product and its Category by the Product's normalized name after a unique-constraint
-// race (see src/db/pg-errors.ts), to build the duplicate message (with the existing Product's
+// race (see src/db/db-errors.ts), to build the duplicate message (with the existing Product's
 // status, see src/domain/catalog/create-product.ts) from the row that actually won.
 export async function findProductWithCategoryByNormalizedName(
   normalizedName: string,
@@ -54,8 +57,7 @@ export async function findProductWithCategoryByNormalizedName(
 }
 
 // Preloads the Product being edited on the rename/move page; an unknown OR malformed id renders a
-// not-found message rather than a 500 (see src/domain/ids.ts — Postgres rejects a malformed id
-// with 22P02 before this even gets to check for "unknown", so the shape is validated first).
+// not-found message rather than a 500 (see src/domain/ids.ts).
 export async function findProductById(id: string): Promise<ProductRow | null> {
   if (!isValidId(id)) return null;
 
@@ -78,12 +80,13 @@ export async function updateProductNameAndCategory(
     throw new Error(`updateProductNameAndCategory called with a malformed id: ${JSON.stringify(id)}`);
   }
 
-  const [product] = await db
-    .update(products)
-    .set({ name, normalizedName, categoryId })
-    .where(eq(products.id, id))
-    .returning(PRODUCT_COLUMNS);
-  return product;
+  // The UPDATE and the read-back share one transaction: the row lock the UPDATE takes keeps any
+  // other write from landing in between, so the row read back is exactly the one just written.
+  return db.transaction(async (tx) => {
+    await tx.update(products).set({ name, normalizedName, categoryId }).where(eq(products.id, id));
+    const [product] = await tx.select(PRODUCT_COLUMNS).from(products).where(eq(products.id, id)).limit(1);
+    return product;
+  });
 }
 
 export type DeleteProductResult = { outcome: "deleted" } | { outcome: "notFound" };
@@ -92,12 +95,12 @@ export type DeleteProductResult = { outcome: "deleted" } | { outcome: "notFound"
 // this is ever called): removes it wherever it currently is (Pantry, Shopping List or In Cart —
 // CONTEXT.md), with no other rule to enforce (unlike deleteCategory in src/db/categories.ts). The
 // same delete-by-id shape as deleteUser (src/db/users.ts): an unknown or malformed id is reported
-// as "notFound" via a null RETURNING result rather than a database error.
+// as "notFound" because the DELETE matched no row, rather than as a database error.
 export async function deleteProduct(id: string): Promise<DeleteProductResult> {
   if (!isValidId(id)) return { outcome: "notFound" };
 
-  const [deleted] = await db.delete(products).where(eq(products.id, id)).returning({ id: products.id });
-  return deleted ? { outcome: "deleted" } : { outcome: "notFound" };
+  const result = await db.delete(products).where(eq(products.id, id));
+  return affectedRows(result) > 0 ? { outcome: "deleted" } : { outcome: "notFound" };
 }
 
 export type ApplyProductTransitionResult =
@@ -116,12 +119,18 @@ export type ApplyProductTransitionResult =
 export async function applyProductTransition(id: string, transition: ShoppingTransition): Promise<ApplyProductTransitionResult> {
   if (!isValidId(id)) return { outcome: "notFound" };
 
+  // The conditional UPDATE and the read-back of the moved row share one transaction, so the row
+  // read back is exactly the one this UPDATE wrote (its row lock holds until commit).
   const { from, to } = transitionRule(transition);
-  const [product] = await db
-    .update(products)
-    .set({ status: to })
-    .where(and(eq(products.id, id), eq(products.status, from)))
-    .returning(PRODUCT_COLUMNS);
+  const product = await db.transaction(async (tx) => {
+    const result = await tx
+      .update(products)
+      .set({ status: to })
+      .where(and(eq(products.id, id), eq(products.status, from)));
+    if (affectedRows(result) === 0) return null;
+    const [moved] = await tx.select(PRODUCT_COLUMNS).from(products).where(eq(products.id, id)).limit(1);
+    return moved ?? null;
+  });
 
   if (product) return { outcome: "moved", product };
 
@@ -155,9 +164,8 @@ export async function toggleProductInCart(id: string): Promise<ApplyProductTrans
   return applyProductTransition(id, transition);
 }
 
-// Finish Trip (ticket #10): returns every In Cart Product to the Pantry in a single atomic
-// statement (a single UPDATE is atomic on its own; no explicit transaction is needed since there
-// is only one statement). Reads its (from, to) pair from the shared transition table rather than
+// Finish Trip (ticket #10): returns every In Cart Product to the Pantry atomically (see
+// moveAllWithStatus below). Reads its (from, to) pair from the shared transition table rather than
 // hardcoding the two status literals, so that table stays the single source of truth for every
 // Shopping status change. Returns the ids actually affected — exactly the Products that were In
 // Cart a moment ago — which the caller shows in the undo notification and passes to
@@ -165,18 +173,12 @@ export async function toggleProductInCart(id: string): Promise<ApplyProductTrans
 // the Pantry) is untouched: the WHERE clause never matches those rows.
 export async function finishTrip(): Promise<string[]> {
   const { from, to } = transitionRule("finishTrip");
-  const rows = await db
-    .update(products)
-    .set({ status: to })
-    .where(eq(products.status, from))
-    .returning({ id: products.id });
-  return rows.map((row) => row.id);
+  return moveAllWithStatus([from], to);
 }
 
 // Reset (ticket #12, Admin-only — enforced by src/lib/session.ts#requireAdmin before this is ever
-// called): returns every Product on the Shopping List, whether In Cart or not, to the Pantry in a
-// single atomic UPDATE ... WHERE status IN (...) statement (atomic on its own, like finishTrip
-// above; a single statement needs no explicit transaction). Reads its affected statuses and
+// called): returns every Product on the Shopping List, whether In Cart or not, to the Pantry
+// atomically, like finishTrip above (see moveAllWithStatus below). Reads its affected statuses and
 // destination from RESET_TRANSITION (src/domain/shopping/status.ts), the same table finishTrip's
 // own (from, to) pair comes from, rather than repeating the status literals here. Never deletes
 // Products or Categories, and there is no undo (see CONTEXT.md) — Reset is guarded by a
@@ -184,12 +186,24 @@ export async function finishTrip(): Promise<string[]> {
 // affected, purely so the caller can report how many Products moved; nothing here restores them.
 export async function resetShoppingList(): Promise<string[]> {
   const { from, to } = RESET_TRANSITION;
-  const rows = await db
-    .update(products)
-    .set({ status: to })
-    .where(inArray(products.status, from))
-    .returning({ id: products.id });
-  return rows.map((row) => row.id);
+  return moveAllWithStatus(from, to);
+}
+
+// Moves every Product currently in one of the `from` statuses to `to`, and returns exactly the
+// ids it moved. MariaDB has no UPDATE ... RETURNING, so the matching rows are locked first
+// (SELECT ... FOR UPDATE) and then updated by id, both inside one transaction: no other write can
+// change those rows' status in between, so the ids read are precisely the ids updated.
+async function moveAllWithStatus(from: readonly ProductStatus[], to: ProductStatus): Promise<string[]> {
+  return db.transaction(async (tx) => {
+    const rows = await tx
+      .select({ id: products.id })
+      .from(products)
+      .where(inArray(products.status, [...from]))
+      .for("update");
+    const ids = rows.map((row) => row.id);
+    if (ids.length > 0) await tx.update(products).set({ status: to }).where(inArray(products.id, ids));
+    return ids;
+  });
 }
 
 export type UndoFinishTripResult = { outcome: "ok" } | { outcome: "stale" };
@@ -197,20 +211,20 @@ export type UndoFinishTripResult = { outcome: "ok" } | { outcome: "stale" };
 // Undo of Finish Trip (ticket #10): puts exactly the Products Finish Trip just returned to the
 // Pantry back In Cart, all-or-nothing. dedupeValidIds cleans the ids first (they arrive from the
 // browser via a server action rather than from a query this module trusts): a malformed one is
-// dropped rather than reaching Postgres, which would otherwise reject the whole statement with
-// 22P02, and a duplicate never counts twice. An empty result is a no-op.
+// dropped rather than reaching the database, and a duplicate never counts twice. An empty result
+// is a no-op.
 //
-// The conditional UPDATE (WHERE id IN (...) AND status = 'pantry') is the same atomic guard as
-// applyProductTransition's, just widened to many ids at once: if a Product among them was changed
-// by someone else in the meantime (e.g. moved back onto the Shopping List directly), it won't
-// match. Whether that's enough to proceed is decideUndoFinishTrip's call (the pure, unit-tested
-// half of this decision, see src/domain/shopping/finish-trip.ts) — it gets a minimal {id, status}
-// view built from what this UPDATE's own RETURNING already determined (a returned id was `from`
-// a moment ago; any other requested id provably was not, or the WHERE clause would have matched
-// it), so no separate read is added just to re-derive what this statement already knows. Because
-// this must be all-or-nothing rather than "restore whichever ones still match", a stale decision
-// rolls back the whole transaction via tx.rollback() (which rejects db.transaction()'s promise
-// with TransactionRollbackError) instead of leaving a partial restore in place.
+// The locked read (WHERE id IN (...) AND status = 'pantry' ... FOR UPDATE) followed by the UPDATE
+// of exactly those rows is the same atomic guard as applyProductTransition's, just widened to many
+// ids at once: if a Product among them was changed by someone else in the meantime (e.g. moved
+// back onto the Shopping List directly), it won't match. Whether that's enough to proceed is
+// decideUndoFinishTrip's call (the pure, unit-tested half of this decision, see
+// src/domain/shopping/finish-trip.ts) — it gets a minimal {id, status} view built from that locked
+// read (a matched id is `from` and stays so until commit, since its row is locked; any other
+// requested id provably was not, or the WHERE clause would have matched it). Because this must be
+// all-or-nothing rather than "restore whichever ones still match", a stale decision rolls back the
+// whole transaction via tx.rollback() (which rejects db.transaction()'s promise with
+// TransactionRollbackError) instead of leaving a partial restore in place.
 export async function undoFinishTrip(productIds: readonly string[]): Promise<UndoFinishTripResult> {
   const candidateIds = dedupeValidIds(productIds);
   if (candidateIds.length === 0) return { outcome: "ok" };
@@ -219,10 +233,16 @@ export async function undoFinishTrip(productIds: readonly string[]): Promise<Und
   try {
     await db.transaction(async (tx) => {
       const rows = await tx
-        .update(products)
-        .set({ status: to })
+        .select({ id: products.id })
+        .from(products)
         .where(and(inArray(products.id, candidateIds), eq(products.status, from)))
-        .returning({ id: products.id });
+        .for("update");
+      if (rows.length > 0) {
+        await tx
+          .update(products)
+          .set({ status: to })
+          .where(inArray(products.id, rows.map((row) => row.id)));
+      }
 
       const matchedIds = new Set(rows.map((row) => row.id));
       const currentStatuses = candidateIds.map((id) => ({ id, status: matchedIds.has(id) ? from : to }));
