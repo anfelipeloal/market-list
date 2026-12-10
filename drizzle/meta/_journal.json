@@ -1,47 +1,19 @@
 {
   "version": "7",
-  "dialect": "postgresql",
+  "dialect": "mysql",
   "entries": [
     {
       "idx": 0,
-      "version": "7",
-      "when": 1789387727033,
-      "tag": "0000_create_categories",
+      "version": "5",
+      "when": 1796940081854,
+      "tag": "0000_create_schema",
       "breakpoints": true
     },
     {
       "idx": 1,
-      "version": "7",
-      "when": 1789434577781,
-      "tag": "0001_create_users_and_sessions",
-      "breakpoints": true
-    },
-    {
-      "idx": 2,
-      "version": "7",
-      "when": 1789435940209,
-      "tag": "0002_create_sign_in_attempts",
-      "breakpoints": true
-    },
-    {
-      "idx": 3,
-      "version": "7",
-      "when": 1789437675989,
-      "tag": "0003_create_products",
-      "breakpoints": true
-    },
-    {
-      "idx": 4,
-      "version": "7",
-      "when": 1789474472753,
-      "tag": "0004_add_product_status",
-      "breakpoints": true
-    },
-    {
-      "idx": 5,
-      "version": "7",
-      "when": 1789821692294,
-      "tag": "0005_seed_starting_categories",
+      "version": "5",
+      "when": 1796940084389,
+      "tag": "0001_seed_categories_and_locks",
       "breakpoints": true
     }
   ]

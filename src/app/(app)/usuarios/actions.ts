@@ -13,7 +13,7 @@ import {
   updateUserPin,
   withAdminGuardLock,
 } from "@/db/users";
-import { writeUniqueOrDuplicate } from "@/db/pg-errors";
+import { writeUniqueOrDuplicate } from "@/db/db-errors";
 import { validatePinChange } from "@/domain/access/change-pin";
 import { validateNewUser } from "@/domain/access/create-user";
 import { validateGrantAdmin } from "@/domain/access/grant-admin";
@@ -48,7 +48,7 @@ export async function createUser(_prevState: CreateUserState, formData: FormData
 
   // The domain check above already read the existing Users, but a concurrent create could have
   // won the same name or PIN since; the unique constraints are the final guard (see
-  // src/db/pg-errors.ts and insertUserOrDuplicate's own comment for why this can't reuse
+  // src/db/db-errors.ts and insertUserOrDuplicate's own comment for why this can't reuse
   // writeUniqueOrDuplicate as-is).
   const outcome = await insertUserOrDuplicate(result.name, result.normalizedName, result.pin);
   if (outcome.outcome === "duplicateName") return { error: "Ya existe un usuario con ese nombre." };

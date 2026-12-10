@@ -9,7 +9,7 @@ import {
   listCategories,
   updateCategoryName,
 } from "@/db/categories";
-import { writeUniqueOrDuplicate } from "@/db/pg-errors";
+import { writeUniqueOrDuplicate } from "@/db/db-errors";
 import {
   deleteProduct as deleteProductRow,
   findProductWithCategoryByNormalizedName,
@@ -48,7 +48,7 @@ export async function createCategory(_prevState: CreateCategoryState, formData: 
 
   // The domain check above already read the existing Categories, but a concurrent create could
   // have won the same name since; the unique constraint is the final guard (see
-  // src/db/pg-errors.ts). writeUniqueOrDuplicate re-reads the row that won to build the same
+  // src/db/db-errors.ts). writeUniqueOrDuplicate re-reads the row that won to build the same
   // duplicate message.
   const outcome = await writeUniqueOrDuplicate({
     write: () => insertCategory(result.name, result.normalizedName),
@@ -241,7 +241,7 @@ export async function deleteCategory(categoryId: string): Promise<DeleteCategory
 
   // The domain check above already read the existing Products, but a concurrent create-Product
   // could still land in this Category since; the "on delete restrict" foreign key is the final
-  // guard (see src/db/categories.ts#deleteCategory and src/db/pg-errors.ts#isForeignKeyViolation).
+  // guard (see src/db/categories.ts#deleteCategory and src/db/db-errors.ts#isForeignKeyViolation).
   const outcome = await deleteCategoryRow(decision.category.id);
   if (outcome.outcome === "hasProducts") return { outcome: "hasProducts" };
   if (outcome.outcome === "notFound") return { outcome: "notFound" };
