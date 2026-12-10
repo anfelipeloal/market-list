@@ -13,8 +13,10 @@ import { SESSION_COOKIE_NAME } from "@/lib/session-cookie";
 // must be able to fetch all of them without a session cookie for "Add to Home Screen" to work
 // before a User has ever signed in, and for the service worker to register and update regardless
 // of session state. Redirecting any of them to /ingresar would make a manifest fetch resolve to an
-// HTML page instead of JSON, which browsers treat as "not installable".
-const PUBLIC_PATHS = new Set(["/ingresar", "/manifest.webmanifest", "/sw.js", "/apple-icon"]);
+// HTML page instead of JSON, which browsers treat as "not installable". The same goes for /icon,
+// the browser tab's favicon (src/app/icon.tsx): redirected, the sign-in screen itself would show no
+// icon.
+const PUBLIC_PATHS = new Set(["/ingresar", "/manifest.webmanifest", "/sw.js", "/apple-icon", "/icon"]);
 // Prefix, not exact match: the manifest's icons are a parameterized route
 // (src/app/icons/[size]/route.tsx), e.g. /icons/192 and /icons/512.
 const PUBLIC_PATH_PREFIXES = ["/icons/"];
