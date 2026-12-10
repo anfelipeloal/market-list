@@ -15,7 +15,7 @@
     "db:stop": "docker compose stop",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
-    "build:deploy": "drizzle-kit migrate && next build",
+    "build:deploy": "drizzle-kit migrate && next build --webpack",
     "db:copy-from-supabase": "node scripts/copy-from-supabase.mts"
   },
   "dependencies": {

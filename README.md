@@ -92,7 +92,7 @@ The app runs as a Node.js web app on Hostinger (Business or Cloud plan) with a H
 
 1. In hPanel, create a MariaDB database and user (**Databases**). Check its version in phpMyAdmin with `SELECT VERSION();` and keep `docker-compose.yml`'s image on the same major version.
 2. Add the Node.js web app from this GitHub repository, deploying **only `main`** so that no half-finished migration on a branch ever reaches production.
-3. Set the build command to `pnpm build:deploy`, which applies pending migrations and then builds, and the start command to `pnpm start`. Every deploy migrates its own database; there is no manual migration or seed step.
+3. Set the build command to `pnpm build:deploy`, which applies pending migrations and then builds, and the start command to `pnpm start`. Every deploy migrates its own database; there is no manual migration or seed step. The deploy build uses webpack (`next build --webpack`) instead of Turbopack: on Hostinger's builder, Turbopack's separate Node process for PostCSS (Tailwind) dies before Turbopack can connect to it, failing the build on `globals.css`. Local `pnpm dev` and `pnpm build` still use Turbopack.
 4. Set these environment variables:
 
 | Variable | Value |
